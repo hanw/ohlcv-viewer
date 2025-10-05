@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OHLCV Viewer (CSV → TradingView Lightweight Charts)</title>
+  <style>
+    :root { --bg: #0b0e11; --fg: #e8e8e8; --muted: #a9a9a9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, 'Helvetica Neue', Arial, 'Noto Sans', 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol'; background: var(--bg); color: var(--fg); }
+    header { padding: 12px 16px; border-bottom: 1px solid #222; display:flex; align-items:center; gap:12px; flex-wrap: wrap;}
+    h1 { font-size: 16px; margin: 0; }
+    .controls { display:flex; gap: 8px; flex-wrap: wrap; align-items:center; }
+    .btn { padding: 8px 12px; background: #1f2937; color: #e5e7eb; border: 1px solid #374151; border-radius: 10px; cursor: pointer; }
+    .btn:hover { background: #111827; }
+    .hint { color: var(--muted); font-size: 13px; }
+    #drop { border: 2px dashed #374151; padding: 10px 12px; border-radius: 10px; }
+    #chart { width: 100%; height: calc(100vh - 100px); }
+    .row { display:flex; gap: 8px; align-items:center; }
+    input[type="file"]{ display:none; }
+    label[for="file"]{ cursor:pointer; }
+    select, input[type="checkbox"]{ background:#0f172a; color:#e5e7eb; border:1px solid #334155; padding:6px 8px; border-radius:8px; }
+    .error { color:#fca5a5; }
+    footer { font-size:12px; color:var(--muted); padding: 6px 12px; border-top:1px solid #222; }
+  </style>
+
+  <!-- Using standalone build: no CORS, works offline -->
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    const { createChart } = LightweightCharts;
+    const el = (sel)=>document.querySelector(sel);
+    let chart, candleSeries, volumeSeries;
+
+    function initChart() {
+      const container = el('#chart');
+      container.innerHTML = '';
+      chart = createChart(container, {
+        height: container.clientHeight,
+        rightPriceScale: { borderVisible: false },
+        timeScale: { borderVisible: false },
+        layout: { background: { type: 'solid', color: getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() }, textColor: getComputedStyle(document.documentElement).getPropertyValue('--fg').trim() },
+        grid: { vertLines: { visible: false }, horzLines: { visible: false } },
+      });
+      candleSeries = chart.addCandlestickSeries();
+      volumeSeries = chart.addHistogramSeries({ priceFormat: { type: 'volume' }, priceScaleId: '' });
+      chart.priceScale('').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+      window.addEventListener('resize', () => chart.applyOptions({ width: container.clientWidth, height: container.clientHeight }));
+    }
+
+    function parseCSV(text) {
+      const rows = text.trim().split(/\r?\n/);
+      if (rows.length < 2) throw new Error('CSV has no data rows');
+      const hdr = rows.shift().split(',').map(h=>h.trim().toLowerCase());
+      
+      // More flexible column detection
+      const findColumn = (possibleNames) => {
+        for (const name of possibleNames) {
+          const idx = hdr.indexOf(name);
+          if (idx >= 0) return idx;
+        }
+        return -1;
+      };
+      
+      const idx = {
+        time: findColumn(['time', 'date', 'timestamp', 'datetime']),
+        open: findColumn(['open', 'o', 'open_price']),
+        high: findColumn(['high', 'h', 'high_price', 'max']),
+        low: findColumn(['low', 'l', 'low_price', 'min']),
+        close: findColumn(['close', 'c', 'close_price', 'price']),
+        volume: findColumn(['volume', 'vol', 'v', 'amount'])
+      };
+      
+      const missing = [];
+      if (idx.time < 0) missing.push('time/date');
+      if (idx.open < 0) missing.push('open');
+      if (idx.high < 0) missing.push('high');
+      if (idx.low < 0) missing.push('low');
+      if (idx.close < 0) missing.push('close');
+      
+      if (missing.length > 0) {
+        throw new Error(`Missing required columns: ${missing.join(', ')}. Found columns: ${hdr.join(', ')}`);
+      }
+      
+      const parseTime = s => { 
+        const d = new Date(s); 
+        return isNaN(d.getTime()) ? Number(s) : Math.floor(d.getTime()/1000); 
+      };
+      
+      return rows.map(r=>r.split(',')).map(c=>({ 
+        time: parseTime(c[idx.time]), 
+        open:+c[idx.open], 
+        high:+c[idx.high], 
+        low:+c[idx.low], 
+        close:+c[idx.close], 
+        volume: idx.volume>=0?+c[idx.volume]:undefined 
+      })).sort((a,b)=>a.time-b.time);
+    }
+
+    function setData(bars) {
+      if (!chart) initChart();
+      candleSeries.setData(bars.map(({time, open, high, low, close}) => ({ time, open, high, low, close })));
+      volumeSeries.setData(bars.map(({time, volume}) => ({ time, value: volume ?? 0 })));
+      chart.timeScale().fitContent();
+    }
+
+    async function loadFromURL(url) {
+      const resp = await fetch(url, { cache: 'no-store' });
+      if (!resp.ok) throw new Error('Failed to fetch CSV: ' + resp.status);
+      const text = await resp.text();
+      const bars = parseCSV(text);
+      setData(bars);
+      el('#current-file').textContent = url;
+      el('#error').textContent = '';
+    }
+
+    function loadFromFile(file) {
+      const reader = new FileReader();
+      reader.onload = e => {
+        try {
+          const bars = parseCSV(e.target.result);
+          setData(bars);
+          el('#current-file').textContent = file.name;
+          el('#error').textContent = '';
+        } catch (err) { el('#error').textContent = err.message; }
+      };
+      reader.onerror = () => el('#error').textContent = 'Error reading file';
+      reader.readAsText(file);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      initChart();
+      loadFromURL('data/sample.csv').catch(e => el('#error').textContent = e.message);
+      const fileInput = el('#file');
+      fileInput.addEventListener('change', () => { if (fileInput.files[0]) loadFromFile(fileInput.files[0]); });
+      el('#drop').addEventListener('dragover', e => { e.preventDefault(); });
+      el('#drop').addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer.files[0]) loadFromFile(e.dataTransfer.files[0]); });
+      el('#load-sample').addEventListener('click', () => loadFromURL('data/sample.csv'));
+      el('#url-load').addEventListener('click', () => {
+        const url = prompt('Enter CSV URL (must allow CORS):');
+        if (url) loadFromURL(url).catch(e => el('#error').textContent = e.message);
+      });
+    });
+  </script>
+</head>
+<body>
+  <header>
+    <h1>OHLCV Viewer</h1>
+    <div class="controls">
+      <label class="btn" id="drop" for="file"><input id="file" type="file" accept=".csv,text/csv" />📄 Choose / Drop CSV</label>
+      <button class="btn" id="load-sample">Load sample</button>
+      <button class="btn" id="url-load">Load from URL</button>
+      <span class="hint">Headers: time, open, high, low, close, (volume optional).</span>
+    </div>
+    <div class="row hint">Current: <span id="current-file">data/sample.csv</span></div>
+    <div id="error" class="error"></div>
+  </header>
+  <div id="chart"></div>
+  <footer>Powered by TradingView <a href="https://github.com/tradingview/lightweight-charts" target="_blank">Lightweight Charts</a>.</footer>
+</body>
+</html>
